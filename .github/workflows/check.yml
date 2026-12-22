@@ -1,0 +1,97 @@
+name: Check
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - name: Tests
+        run: node --test "test/*.test.mjs"
+
+      - name: Break something for real and put it back (Mac)
+        if: runner.os == 'macOS'
+        run: |
+          label=com.example.afterupdate-ci
+          plist="$HOME/Library/LaunchAgents/$label.plist"
+          au="$HOME/.afterupdate/bin/afterupdate"
+          mkdir -p "$HOME/Library/LaunchAgents"
+          printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' '<plist version="1.0"><dict>' \
+            "<key>Label</key><string>$label</string>" \
+            '<key>ProgramArguments</key><array><string>/bin/sleep</string><string>3600</string></array>' \
+            '<key>RunAtLoad</key><true/></dict></plist>' > "$plist"
+          launchctl bootstrap "gui/$(id -u)" "$plist"
+
+          ./install.sh
+          test -f "$HOME/.afterupdate/baseline.json"
+          test -f "$HOME/Library/LaunchAgents/com.jatsrahul.afterupdate.plist"
+
+          launchctl bootout "gui/$(id -u)/$label"
+          sleep 3
+          node test/ci-helper.mjs pretend-update
+          "$au" auto --no-wait
+          node test/ci-helper.mjs open "agent:$label.plist"
+
+          "$au" fix --yes || true
+          launchctl print "gui/$(id -u)/$label" > /dev/null
+          node test/ci-helper.mjs closed "agent:$label.plist"
+
+          "$au" uninstall
+          test ! -e "$HOME/.afterupdate"
+          test ! -e "$HOME/Library/LaunchAgents/com.jatsrahul.afterupdate.plist"
+          if grep -q afterupdate "$HOME/.zshrc"; then exit 1; fi
+          launchctl bootout "gui/$(id -u)/$label"
+          rm "$plist"
+
+      - name: Break something for real and put it back (Windows)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $au = "$HOME\.afterupdate\bin\afterupdate.cmd"
+          $task = 'AfterUpdate CI Task'
+          Set-Service Spooler -StartupType Automatic
+          Start-Service Spooler
+          Register-ScheduledTask -TaskName $task -Action (New-ScheduledTaskAction -Execute cmd.exe -Argument '/c exit') -Trigger (New-ScheduledTaskTrigger -AtLogOn) | Out-Null
+
+          .\install.ps1
+          if (-not (Test-Path "$HOME\.afterupdate\baseline.json")) { throw 'no baseline' }
+          $lnk = Join-Path ([Environment]::GetFolderPath('Startup')) 'afterupdate.lnk'
+          if (-not (Test-Path $lnk)) { throw 'no startup shortcut' }
+
+          Stop-Service Spooler -Force
+          Set-Service Spooler -StartupType Disabled
+          Disable-ScheduledTask -TaskName $task | Out-Null
+          node test/ci-helper.mjs pretend-update
+          if ($LASTEXITCODE -ne 0) { throw 'could not edit the baseline' }
+          & $au auto --no-wait
+          if ($LASTEXITCODE -ne 0) { throw 'auto failed' }
+          node test/ci-helper.mjs open service:Spooler "task:\$task"
+          if ($LASTEXITCODE -ne 0) { throw 'breakage was not reported' }
+
+          & $au fix --yes
+          $s = Get-CimInstance Win32_Service -Filter "Name='Spooler'"
+          if ($s.State -ne 'Running' -or $s.StartMode -ne 'Auto') { throw "Spooler not restored: $($s.State) $($s.StartMode)" }
+          if ((Get-ScheduledTask -TaskName $task).State -eq 'Disabled') { throw 'task not restored' }
+          node test/ci-helper.mjs closed service:Spooler "task:\$task"
+          if ($LASTEXITCODE -ne 0) { throw 'still reported after the fix' }
+
+          & $au uninstall
+          Start-Sleep 8
+          if (Test-Path "$HOME\.afterupdate") { throw 'folder still there' }
+          if (Test-Path $lnk) { throw 'startup shortcut still there' }
+          if ([Environment]::GetEnvironmentVariable('Path','User') -like '*afterupdate*') { throw 'PATH not cleaned' }
+          Unregister-ScheduledTask -TaskName $task -Confirm:$false
+          exit 0
