@@ -61,7 +61,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $au = "$HOME\.afterupdate\bin\afterupdate.cmd"
-          $task = 'AfterUpdate CI Task'
+          $task = 'Nightly Copy Job'
           Set-Service Spooler -StartupType Automatic
           Start-Service Spooler
           Register-ScheduledTask -TaskName $task -Action (New-ScheduledTaskAction -Execute cmd.exe -Argument '/c exit') -Trigger (New-ScheduledTaskTrigger -AtLogOn) | Out-Null
